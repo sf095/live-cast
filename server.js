@@ -13,6 +13,7 @@ const { spawn, execSync } = require('child_process');
 
 const castManager = require('./services/castManager');
 const historyStore = require('./services/historyStore');
+const airplayPairManager = require('./services/airplayPairManager');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -143,12 +144,13 @@ function parseAtvremoteScan(stdout) {
   const devices = [];
   const lines = stdout.split('\n');
   let currentDevice = null;
+  let inIdentifiers = false;
+  let inServices = false;
 
   lines.forEach((line) => {
     const nameMatch = line.match(/^\s*Name:\s*(.+)$/i);
     const modelMatch = line.match(/^\s*Model\/SW:\s*(.+)$/i);
     const addressMatch = line.match(/^\s*Address:\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
-    const idMatch = line.match(/^\s*-\s*(.+)$/);
 
     if (nameMatch) {
       if (currentDevice && currentDevice.ip && currentDevice.name) {
@@ -160,13 +162,40 @@ function parseAtvremoteScan(stdout) {
         id: '',
         info: 'AirPlay Device',
         type: 'airplay',
+        paired: true,
+        requiresPairing: false,
       };
-    } else if (modelMatch && currentDevice) {
-      currentDevice.info = `${modelMatch[1].trim()} (AirPlay)`;
-    } else if (addressMatch && currentDevice) {
-      currentDevice.ip = addressMatch[1].trim();
-    } else if (idMatch && currentDevice && !currentDevice.id) {
-      currentDevice.id = idMatch[1].trim();
+      inIdentifiers = false;
+      inServices = false;
+    } else if (currentDevice) {
+      if (line.match(/^\s*Identifiers:/i)) {
+        inIdentifiers = true;
+        inServices = false;
+      } else if (line.match(/^\s*Services:/i)) {
+        inServices = true;
+        inIdentifiers = false;
+      } else if (modelMatch) {
+        currentDevice.info = `${modelMatch[1].trim()} (AirPlay)`;
+      } else if (addressMatch) {
+        currentDevice.ip = addressMatch[1].trim();
+      } else if (inIdentifiers) {
+        const idMatch = line.match(/^\s*-\s*([0-9A-Fa-f:_-]+)$/);
+        if (idMatch && !currentDevice.id) {
+          currentDevice.id = idMatch[1].trim();
+        }
+      } else if (inServices) {
+        if (line.includes('Protocol: AirPlay')) {
+          if (line.includes('Credentials: None')) {
+            currentDevice.paired = false;
+            if (line.includes('Pairing: Mandatory') || line.includes('Pairing: Optional')) {
+              currentDevice.requiresPairing = true;
+            }
+          } else {
+            currentDevice.paired = true;
+            currentDevice.requiresPairing = false;
+          }
+        }
+      }
     }
   });
 
@@ -389,8 +418,55 @@ app.get('/api/cast/status', (req, res) => {
   res.json(castManager.getSessionStatus(since));
 });
 
+// POST: Start AirPlay device pairing (triggers TV to display 4-digit PIN)
+app.post('/api/airplay/pair/start', async (req, res) => {
+  const { ip, deviceId } = req.body || {};
+  if (!ip) {
+    return res.status(400).json({ success: false, error: 'Device IP is required.' });
+  }
+  if (!castManager.isValidIP(ip)) {
+    return res.status(400).json({ success: false, error: 'Invalid IP address format.' });
+  }
+
+  try {
+    castManager.appendLog('AirPlay', `Starting pairing process for ${ip} (${deviceId || 'no ID'})...`);
+    const result = await airplayPairManager.startAirPlayPairing(ip, deviceId);
+    castManager.appendLog('AirPlay', `Pairing initiated: PIN displayed on screen for ${ip}`);
+    res.json(result);
+  } catch (err) {
+    castManager.appendLog('AirPlay-Error', `Failed to start pairing with ${ip}: ${err.message}`);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST: Finish AirPlay device pairing with user-entered PIN
+app.post('/api/airplay/pair/finish', async (req, res) => {
+  const { pin } = req.body || {};
+  if (!pin || typeof pin !== 'string') {
+    return res.status(400).json({ success: false, error: 'PIN code is required as a string.' });
+  }
+
+  try {
+    castManager.appendLog('AirPlay', `Submitting PIN for pairing...`);
+    const result = await airplayPairManager.finishAirPlayPairing(pin);
+    castManager.appendLog('AirPlay', `Pairing succeeded! Credentials saved.`);
+    scanCache.timestamp = 0; // Invalidate scan cache
+    res.json(result);
+  } catch (err) {
+    castManager.appendLog('AirPlay-Error', `Pairing failed: ${err.message}`);
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// POST: Cancel active AirPlay device pairing
+app.post('/api/airplay/pair/cancel', (_req, res) => {
+  airplayPairManager.cancelAirPlayPairing();
+  castManager.appendLog('AirPlay', `Pairing session cancelled.`);
+  res.json({ success: true, message: 'Pairing cancelled.' });
+});
+
 // GET: Local stream proxy for AirPlay
-app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts'], (req, res) => {
+app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts'], async (req, res) => {
   const { url, token } = req.query;
 
   if (!url) {
@@ -407,7 +483,7 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
     return res.status(400).send('Invalid URL. Only http/https URLs are supported.');
   }
 
-  // Retrieve headers and keys from token store (secure, single-use)
+  // Retrieve headers and keys from token store (secure, rolling token)
   let parsedHeaders = {};
   let parsedKeys = [];
   if (token) {
@@ -415,6 +491,87 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
     if (stored) {
       parsedHeaders = stored.headers || {};
       parsedKeys = stored.keys || [];
+    }
+  }
+
+  // ── Native HLS Manifest Proxy for AirPlay/Smart TVs (Non-DRM) ─────────────
+  // If the stream is an HLS playlist (.m3u8), proxy the text manifest directly
+  // and rewrite child segment URLs to route through /api/hls/segment.
+  // This avoids dumping raw MPEG-TS into an .m3u8 URL, which causes infinite loading spinners.
+  const isHls = parsedKeys.length === 0 && (req.path.endsWith('.m3u8') || url.includes('m3u8'));
+  if (isHls) {
+    castManager.appendLog('AirPlay', `Stream Proxy: Serving rewritten HLS manifest for ${url}`);
+    const fetchHeaders = {};
+    if (parsedHeaders && typeof parsedHeaders === 'object') {
+      Object.entries(parsedHeaders).forEach(([k, v]) => {
+        if (k.trim() && v.trim()) fetchHeaders[k.trim()] = v.trim();
+      });
+    }
+    if (!fetchHeaders['User-Agent']) {
+      fetchHeaders['User-Agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+    }
+
+    try {
+      const upstreamRes = await fetch(url, { headers: fetchHeaders });
+      if (!upstreamRes.ok) {
+        return res.status(upstreamRes.status).send(`Upstream manifest returned ${upstreamRes.status}`);
+      }
+
+      const playlistText = await upstreamRes.text();
+      const host = req.get('host');
+      const protocol = req.protocol;
+      const baseUrl = url;
+
+      const lines = playlistText.split('\n');
+      const rewritten = [];
+
+      for (let line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          rewritten.push(line);
+          continue;
+        }
+
+        // Handle URI in tags: #EXT-X-KEY:...,URI="..." or #EXT-X-MAP:URI="..."
+        if (trimmed.startsWith('#EXT-X-KEY:') || trimmed.startsWith('#EXT-X-MAP:')) {
+          const rewrittenTag = trimmed.replace(/URI=["']([^"']+)["']/g, (_match, uri) => {
+            try {
+              const absUri = new URL(uri, baseUrl).toString();
+              return `URI="${protocol}://${host}/api/hls/segment?url=${encodeURIComponent(absUri)}&token=${token || ''}"`;
+            } catch {
+              return _match;
+            }
+          });
+          rewritten.push(rewrittenTag);
+          continue;
+        }
+
+        if (trimmed.startsWith('#')) {
+          rewritten.push(line);
+          continue;
+        }
+
+        try {
+          const absUri = new URL(trimmed, baseUrl).toString();
+          const isSubPlaylist = absUri.includes('.m3u8') || absUri.includes('format=m3u8');
+          const endpoint = isSubPlaylist ? '/api/stream.m3u8' : '/api/hls/segment';
+          rewritten.push(`${protocol}://${host}${endpoint}?url=${encodeURIComponent(absUri)}&token=${token || ''}`);
+        } catch {
+          rewritten.push(line);
+        }
+      }
+
+      const output = rewritten.join('\n');
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      return res.send(output);
+    } catch (err) {
+      castManager.appendLog('System-Error', `HLS Manifest proxy error: ${err.message}`);
+      if (!res.headersSent) {
+        return res.status(500).send(`Failed to proxy HLS manifest: ${err.message}`);
+      }
+      return;
     }
   }
 
@@ -646,6 +803,64 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
   }
 });
 
+// GET: Local HLS segment and key proxy for AirPlay
+app.get(['/api/hls/segment', '/api/hls/segment.ts', '/api/hls/key'], async (req, res) => {
+  const { url, token } = req.query;
+
+  if (!url || !castManager.isValidURL(url)) {
+    return res.status(400).send('Valid URL query parameter is required.');
+  }
+
+  const stored = token ? castManager.retrieveHeaders(token) : null;
+  const headers = {};
+  if (stored && stored.headers) {
+    Object.entries(stored.headers).forEach(([k, v]) => {
+      if (k.trim() && v.trim()) headers[k.trim()] = v.trim();
+    });
+  }
+  if (!headers['User-Agent']) {
+    headers['User-Agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+  }
+
+  // Forward Range header if TV player sent one
+  if (req.headers.range) {
+    headers['Range'] = req.headers.range;
+  }
+
+  try {
+    const upstreamRes = await fetch(url, { headers });
+    if (!upstreamRes.ok && upstreamRes.status !== 206) {
+      return res.status(upstreamRes.status).send(`Upstream segment returned ${upstreamRes.status}`);
+    }
+
+    const contentType = upstreamRes.headers.get('content-type') || (req.path.includes('key') ? 'application/octet-stream' : 'video/mp2t');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+
+    if (upstreamRes.headers.get('content-length')) {
+      res.setHeader('Content-Length', upstreamRes.headers.get('content-length'));
+    }
+    if (upstreamRes.headers.get('content-range')) {
+      res.setHeader('Content-Range', upstreamRes.headers.get('content-range'));
+      res.status(206);
+    } else {
+      res.status(upstreamRes.status);
+    }
+
+    const { Readable } = require('stream');
+    const nodeStream = Readable.fromWeb(upstreamRes.body);
+    nodeStream.on('error', (err) => {
+      castManager.appendLog('System-Error', `Segment stream pipe error: ${err.message}`);
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    castManager.appendLog('System-Error', `HLS Segment proxy error: ${err.message}`);
+    if (!res.headersSent) {
+      res.status(500).send(`Failed to proxy HLS segment: ${err.message}`);
+    }
+  }
+});
+
 // ── History CRUD ──────────────────────────────────────────────────────────────
 
 // GET: All saved presets
@@ -735,12 +950,14 @@ app.delete('/api/history/:id', async (req, res) => {
 
 process.on('SIGINT', () => {
   console.log('SIGINT received, cleaning up...');
+  airplayPairManager.cancelAirPlayPairing();
   castManager.shutdown();
   process.exit();
 });
 
 process.on('SIGTERM', () => {
   console.log('SIGTERM received, cleaning up...');
+  airplayPairManager.cancelAirPlayPairing();
   castManager.shutdown();
   process.exit();
 });

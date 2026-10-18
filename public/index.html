@@ -65,6 +65,9 @@
             <button type="button" class="btn btn-secondary-sm btn-scan" id="btn-scan">
               <i data-lucide="refresh-cw" id="scan-icon"></i> Scan Devices
             </button>
+            <button type="button" class="btn btn-secondary-sm btn-pair" id="btn-pair" style="display: none;">
+              <i data-lucide="key-round" id="pair-icon"></i> Pair Device
+            </button>
           </div>
         </div>
 
@@ -280,6 +283,61 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-cancel" id="btn-cancel-modal">Cancel</button>
           <button type="submit" class="btn btn-cast btn-save-preset" id="btn-save-preset">Save Preset</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- AirPlay Pairing Modal -->
+  <div class="modal-overlay" id="pair-modal" role="dialog" aria-modal="true" aria-labelledby="pair-modal-title">
+    <div class="modal-content glass-card">
+      <div class="modal-header">
+        <h3 class="modal-title" id="pair-modal-title"><i data-lucide="shield-check"></i> AirPlay Device Pairing</h3>
+        <button type="button" class="btn-icon" id="btn-close-pair-modal" aria-label="Close modal">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+
+      <div id="pair-step-loading" class="pair-step" style="text-align: center; padding: 2rem 1rem;">
+        <div class="spinner" style="width: 32px; height: 32px; margin: 0 auto 1rem;"></div>
+        <p id="pair-loading-text" style="font-size: 1.05rem; font-weight: 500;">Connecting to device & requesting PIN...</p>
+        <p class="text-muted" style="font-size: 0.85rem; margin-top: 0.5rem;">Please look at your TV screen for a 4-digit passcode.</p>
+      </div>
+
+      <form id="pair-form" class="pair-step" style="display: none;" onsubmit="return false;">
+        <div style="background: rgba(255, 255, 255, 0.05); border-radius: 8px; padding: 0.85rem 1rem; margin-bottom: 1.25rem; border: 1px solid rgba(255,255,255,0.1);">
+          <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem;">
+            <i data-lucide="tv" style="width: 18px; height: 18px; color: #fbbf24;"></i>
+            <strong id="pair-device-name" style="font-size: 1rem;">AirPlay Receiver</strong>
+          </div>
+          <div id="pair-device-ip" class="text-muted" style="font-size: 0.85rem; margin-left: 1.6rem;">192.168.100.96</div>
+        </div>
+
+        <div class="form-group">
+          <label for="pair-pin-input" style="font-size: 0.95rem; font-weight: 600;">
+            Enter 4-Digit Passcode from TV
+          </label>
+          <p class="text-muted" style="font-size: 0.825rem; margin-bottom: 0.75rem;">
+            Enter the code currently displayed on your TV screen to pair pyatv.
+          </p>
+          <input 
+            type="text" 
+            id="pair-pin-input" 
+            placeholder="0000" 
+            maxlength="8" 
+            pattern="[0-9]*" 
+            autocomplete="one-time-code"
+            style="font-size: 1.5rem; letter-spacing: 0.25rem; text-align: center; font-weight: 700; padding: 0.75rem;" 
+            required
+          >
+          <div id="pair-error-msg" style="color: #ef4444; font-size: 0.85rem; margin-top: 0.5rem; display: none;"></div>
+        </div>
+
+        <div class="modal-footer" style="margin-top: 1.5rem;">
+          <button type="button" class="btn btn-cancel" id="btn-cancel-pair">Cancel</button>
+          <button type="submit" class="btn btn-cast" id="btn-submit-pair">
+            <i data-lucide="check"></i> Confirm & Pair
+          </button>
         </div>
       </form>
     </div>

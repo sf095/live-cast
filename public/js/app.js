@@ -18,6 +18,7 @@ const state = {
   volume: 50,
   isMuted: false,
   isVolumeChanging: false,
+  pairingSession: null,
 };
 
 // ── DOM References ────────────────────────────────────────────────────────────
@@ -35,6 +36,7 @@ const el = {
     deviceSelect: document.getElementById('device-select'),
     btnScan: document.getElementById('btn-scan'),
     scanIcon: document.getElementById('scan-icon'),
+    btnPair: document.getElementById('btn-pair'),
     streamUrl: document.getElementById('stream-url'),
     headersList: document.getElementById('headers-list'),
     btnAddHeader: document.getElementById('btn-add-header'),
@@ -86,6 +88,21 @@ const el = {
     btnAddKey: document.getElementById('btn-modal-add-key'),
     btnClose: document.getElementById('btn-close-modal'),
     btnCancel: document.getElementById('btn-cancel-modal'),
+  },
+
+  pairModal: {
+    overlay: document.getElementById('pair-modal'),
+    title: document.getElementById('pair-modal-title'),
+    btnClose: document.getElementById('btn-close-pair-modal'),
+    stepLoading: document.getElementById('pair-step-loading'),
+    loadingText: document.getElementById('pair-loading-text'),
+    form: document.getElementById('pair-form'),
+    deviceName: document.getElementById('pair-device-name'),
+    deviceIp: document.getElementById('pair-device-ip'),
+    pinInput: document.getElementById('pair-pin-input'),
+    errorMsg: document.getElementById('pair-error-msg'),
+    btnCancel: document.getElementById('btn-cancel-pair'),
+    btnSubmit: document.getElementById('btn-submit-pair'),
   },
 };
 
@@ -207,6 +224,34 @@ async function scanDevices() {
   }
 }
 
+function updatePairButtonVisibility() {
+  if (!el.controls.btnPair) return;
+  const val = el.controls.deviceSelect.value;
+  if (!val) {
+    el.controls.btnPair.style.display = 'none';
+    return;
+  }
+  try {
+    const parsed = JSON.parse(val);
+    if (parsed.type === 'airplay') {
+      el.controls.btnPair.style.display = 'inline-flex';
+      const dev = state.devices.find((d) => d.ip === parsed.ip && d.type === 'airplay');
+      if (dev && dev.requiresPairing) {
+        el.controls.btnPair.classList.add('required');
+        el.controls.btnPair.innerHTML = '<i data-lucide="key-round"></i> Pair (Required)';
+      } else {
+        el.controls.btnPair.classList.remove('required');
+        el.controls.btnPair.innerHTML = '<i data-lucide="key-round"></i> Re-Pair';
+      }
+      refreshIcons(el.controls.btnPair);
+    } else {
+      el.controls.btnPair.style.display = 'none';
+    }
+  } catch {
+    el.controls.btnPair.style.display = 'none';
+  }
+}
+
 function populateDeviceSelect() {
   const currentVal = el.controls.deviceSelect.value;
   el.controls.deviceSelect.innerHTML = '<option value="" disabled selected>Select a device...</option>';
@@ -217,19 +262,25 @@ function populateDeviceSelect() {
     option.textContent = 'No devices found';
     option.disabled = true;
     el.controls.deviceSelect.appendChild(option);
+    updatePairButtonVisibility();
     return;
   }
 
   state.devices.forEach((dev) => {
     const option = document.createElement('option');
     option.value = JSON.stringify({ ip: dev.ip, type: dev.type, id: dev.id || '' });
-    option.textContent = `${dev.name} (${dev.ip}) [${dev.type === 'airplay' ? 'AirPlay' : 'Chromecast'}]`;
+    let label = `${dev.name} (${dev.ip}) [${dev.type === 'airplay' ? 'AirPlay' : 'Chromecast'}]`;
+    if (dev.type === 'airplay' && dev.requiresPairing) {
+      label += ' ⚠️ [Pairing Required]';
+    }
+    option.textContent = label;
     el.controls.deviceSelect.appendChild(option);
   });
 
   if (currentVal && state.devices.some((d) => JSON.stringify({ ip: d.ip, type: d.type, id: d.id || '' }) === currentVal)) {
     el.controls.deviceSelect.value = currentVal;
   }
+  updatePairButtonVisibility();
 }
 
 // ── Custom Headers Manager ────────────────────────────────────────────────────
@@ -383,6 +434,10 @@ async function handleCastStart() {
       appendErrorLog(`Casting failed to start: ${data.error}`);
       showToast(`Cast failed: ${data.error}`, 'error');
       resetCastButtons();
+
+      if (data.error && data.error.toLowerCase().includes('pairing required')) {
+        openPairModal(ip, deviceId, true);
+      }
     }
   } catch (err) {
     appendErrorLog('Casting failed: Server connection error.');
@@ -886,6 +941,121 @@ async function deletePreset(id) {
   }
 }
 
+// ── AirPlay Pairing Functions ─────────────────────────────────────────────────
+
+async function openPairModal(ip, deviceId = '', autoResumeCast = false) {
+  state.pairingSession = { ip, deviceId, autoResumeCast };
+
+  const dev = state.devices.find((d) => d.ip === ip && d.type === 'airplay');
+  const devName = dev ? dev.name : 'AirPlay Device';
+
+  el.pairModal.deviceName.textContent = devName;
+  el.pairModal.deviceIp.textContent = ip;
+  el.pairModal.pinInput.value = '';
+  el.pairModal.errorMsg.style.display = 'none';
+  el.pairModal.errorMsg.textContent = '';
+  el.pairModal.stepLoading.style.display = 'block';
+  el.pairModal.form.style.display = 'none';
+  el.pairModal.loadingText.textContent = `Connecting to ${devName} & requesting PIN...`;
+  el.pairModal.overlay.classList.add('open');
+  refreshIcons(el.pairModal.overlay);
+
+  try {
+    const res = await fetch('/api/airplay/pair/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip, deviceId }),
+    });
+    const data = await res.json();
+
+    if (data.success) {
+      el.pairModal.stepLoading.style.display = 'none';
+      el.pairModal.form.style.display = 'block';
+      el.pairModal.pinInput.focus();
+      appendSystemLog(`AirPlay pairing initiated for ${devName} (${ip}). PIN displayed on screen.`);
+    } else {
+      el.pairModal.stepLoading.style.display = 'none';
+      el.pairModal.form.style.display = 'block';
+      el.pairModal.errorMsg.textContent = data.error || 'Failed to start pairing.';
+      el.pairModal.errorMsg.style.display = 'block';
+      showToast(`Pairing failed to start: ${data.error}`, 'error');
+    }
+  } catch (err) {
+    el.pairModal.stepLoading.style.display = 'none';
+    el.pairModal.form.style.display = 'block';
+    el.pairModal.errorMsg.textContent = 'Server connection error during pairing.';
+    el.pairModal.errorMsg.style.display = 'block';
+    showToast('Server connection error.', 'error');
+  }
+}
+
+async function handlePairSubmit(e) {
+  if (e) e.preventDefault();
+  const pin = el.pairModal.pinInput.value.trim();
+
+  if (!pin) {
+    el.pairModal.errorMsg.textContent = 'Please enter the 4-digit PIN code.';
+    el.pairModal.errorMsg.style.display = 'block';
+    return;
+  }
+
+  el.pairModal.btnSubmit.disabled = true;
+  el.pairModal.btnSubmit.innerHTML = '<span class="spinner"></span> Verifying...';
+  el.pairModal.errorMsg.style.display = 'none';
+
+  try {
+    const res = await fetch('/api/airplay/pair/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin }),
+    });
+    const data = await res.json();
+
+    if (data.success) {
+      const { ip, autoResumeCast } = state.pairingSession || {};
+      appendSystemLog(`AirPlay device successfully paired: ${data.message}`);
+      showToast('Device paired successfully!', 'success');
+
+      // Mark device as paired in state
+      if (ip) {
+        state.devices.forEach((d) => {
+          if (d.ip === ip && d.type === 'airplay') {
+            d.paired = true;
+            d.requiresPairing = false;
+          }
+        });
+        populateDeviceSelect();
+      }
+
+      closePairModal(false);
+
+      if (autoResumeCast) {
+        appendSystemLog('Automatically resuming cast after pairing...');
+        handleCastStart();
+      }
+    } else {
+      el.pairModal.errorMsg.textContent = data.error || 'Pairing verification failed. Check PIN and try again.';
+      el.pairModal.errorMsg.style.display = 'block';
+      el.pairModal.pinInput.select();
+    }
+  } catch (err) {
+    el.pairModal.errorMsg.textContent = 'Server connection error verifying PIN.';
+    el.pairModal.errorMsg.style.display = 'block';
+  } finally {
+    el.pairModal.btnSubmit.disabled = false;
+    el.pairModal.btnSubmit.innerHTML = '<i data-lucide="check"></i> Confirm & Pair';
+    refreshIcons(el.pairModal.btnSubmit);
+  }
+}
+
+function closePairModal(sendCancel = true) {
+  if (sendCancel) {
+    fetch('/api/airplay/pair/cancel', { method: 'POST' }).catch(() => {});
+  }
+  el.pairModal.overlay.classList.remove('open');
+  state.pairingSession = null;
+}
+
 // ── Initialization ────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -895,6 +1065,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Event listeners
   el.controls.btnScan.addEventListener('click', scanDevices);
+  el.controls.deviceSelect.addEventListener('change', updatePairButtonVisibility);
+  if (el.controls.btnPair) {
+    el.controls.btnPair.addEventListener('click', () => {
+      const val = el.controls.deviceSelect.value;
+      if (!val) return;
+      try {
+        const parsed = JSON.parse(val);
+        openPairModal(parsed.ip, parsed.id);
+      } catch (e) {}
+    });
+  }
   el.controls.btnAddHeader.addEventListener('click', () => addHeaderRow(el.controls.headersList));
   el.modal.btnAddHeader.addEventListener('click', () => addHeaderRow(el.modal.headersList));
   el.controls.btnAddKey.addEventListener('click', () => addKeyRow(el.controls.keysList));
@@ -956,4 +1137,15 @@ document.addEventListener('DOMContentLoaded', () => {
   el.modal.btnClose.addEventListener('click', closePresetModal);
   el.modal.btnCancel.addEventListener('click', closePresetModal);
   el.modal.form.addEventListener('submit', savePreset);
+
+  // Pair modal events
+  if (el.pairModal.btnClose) {
+    el.pairModal.btnClose.addEventListener('click', () => closePairModal(true));
+  }
+  if (el.pairModal.btnCancel) {
+    el.pairModal.btnCancel.addEventListener('click', () => closePairModal(true));
+  }
+  if (el.pairModal.form) {
+    el.pairModal.form.addEventListener('submit', handlePairSubmit);
+  }
 });

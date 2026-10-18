@@ -60,22 +60,30 @@ let activeProxyProcs = [];
 // Secure header and key token store — stored server-side
 // and retrieved by token, never passed in query strings
 const headerTokenStore = new Map();
-const HEADER_TOKEN_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const HEADER_TOKEN_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes of inactivity
 
 function storeHeaders(headers, keys) {
   const token = crypto.randomBytes(16).toString('hex');
-  headerTokenStore.set(token, { headers, keys, createdAt: Date.now() });
-  // Auto-expire stale tokens
-  setTimeout(() => headerTokenStore.delete(token), HEADER_TOKEN_TTL_MS);
+  headerTokenStore.set(token, { headers, keys, createdAt: Date.now(), lastAccessed: Date.now() });
   return token;
 }
 
 function retrieveHeaders(token) {
   const entry = headerTokenStore.get(token);
   if (!entry) return null;
-  // Let the token persist for the 5-minute TTL to allow multiple player range/seek connections
+  entry.lastAccessed = Date.now();
   return { headers: entry.headers, keys: entry.keys };
 }
+
+// Clean up stale tokens inactive for 30 minutes
+setInterval(() => {
+  const now = Date.now();
+  for (const [token, entry] of headerTokenStore.entries()) {
+    if (now - (entry.lastAccessed || entry.createdAt) > HEADER_TOKEN_IDLE_TTL_MS) {
+      headerTokenStore.delete(token);
+    }
+  }
+}, 5 * 60 * 1000).unref();
 
 function registerProxyProc(proc) {
   activeProxyProcs.push(proc);
@@ -138,6 +146,12 @@ function stopCasting(reason = 'cleanup') {
         appendLog('AirPlay-Error', `Stop command exited with code ${code}`);
       }
     });
+  }
+
+  // Clean up header token if active
+  if (activeSession.headerToken) {
+    headerTokenStore.delete(activeSession.headerToken);
+    activeSession.headerToken = null;
   }
 
   // Kill active proxy streams
@@ -238,9 +252,9 @@ async function castViaDLNA(ip, proxyUrl, isHls) {
  * @param {string} proxyUrl - Local proxy stream URL
  * @returns {{ success: boolean, error?: string }}
  */
-function castViaAirPlay(ip, proxyUrl) {
+function castViaAirPlay(ip, proxyUrl, deviceId = '') {
   const playScript = path.join(__dirname, 'playAirplay.py');
-  const args = [playScript, 'play', ip, proxyUrl];
+  const args = [playScript, 'play', ip, proxyUrl, deviceId];
 
   return new Promise((resolve, reject) => {
     try {
@@ -248,6 +262,7 @@ function castViaAirPlay(ip, proxyUrl) {
       activeSession.vlcProc = proc;
 
       let resolved = false;
+      let lastStderr = '';
 
       proc.stdout.on('data', (data) => {
         appendLog('AirPlay', data);
@@ -261,24 +276,25 @@ function castViaAirPlay(ip, proxyUrl) {
       proc.stderr.on('data', (data) => {
         appendLog('AirPlay-Error', data);
         const line = data.toString();
+        lastStderr = line.trim();
         if (line.includes('not authenticated') || line.includes('AuthenticationError')) {
           appendLog('System', `⚠️ PAIRING REQUIRED: This Apple TV / AirPlay receiver requires authentication.`);
-          appendLog('System', `Open a Terminal window on your Mac and run:`);
-          appendLog('System', `  atvremote --id "${activeSession.deviceId}" --protocol airplay pair`);
-          appendLog('System', `Enter the passcode shown on your TV screen. After pairing, try casting again!`);
+          appendLog('System', `Use the "Pair Device" option in Live Cast to enter the PIN displayed on your TV screen.`);
           resolved = true;
+          try { proc.kill('SIGTERM'); } catch (e) {}
           reject(new Error('Pairing required'));
         }
       });
 
       proc.on('exit', (code, signal) => {
-        appendLog('AirPlay', `atvremote process exited with code ${code} and signal ${signal}`);
+        appendLog('AirPlay', `AirPlay process exited with code ${code} and signal ${signal}`);
         if (!resolved) {
           resolved = true;
           if (code === 0) {
             resolve({ success: true });
           } else {
-            reject(new Error(`AirPlay process exited with code ${code}`));
+            const errDetail = lastStderr ? `AirPlay error: ${lastStderr}` : `AirPlay process exited with code ${code}`;
+            reject(new Error(errDetail));
           }
         }
       });
@@ -370,8 +386,9 @@ async function startCast(url, ip, headers, deviceType = 'chromecast', deviceId =
     const localIp = getLocalIPv4();
     const encodedUrl = encodeURIComponent(url);
 
-    // Store headers server-side with a single-use token (never in query string)
+    // Store headers server-side with a rolling session token
     const headerToken = storeHeaders(headers || {}, keys || []);
+    activeSession.headerToken = headerToken;
 
     const isHls = url.includes('m3u8');
     const isDrm = keys && keys.length > 0;
@@ -383,7 +400,7 @@ async function startCast(url, ip, headers, deviceType = 'chromecast', deviceId =
     // Try native AirPlay FIRST (correct and official protocol for Apple TV / AirPlay devices)
     try {
       appendLog('System', `Attempting native AirPlay cast to ${ip}...`);
-      const result = await castViaAirPlay(ip, proxyUrl);
+      const result = await castViaAirPlay(ip, proxyUrl, deviceId);
       return result;
     } catch (err) {
       appendLog('System', `Native AirPlay cast failed: ${err.message}. Trying DLNA fallback...`);
@@ -638,7 +655,7 @@ async function setVolume({ action = 'set', level, step = 5, isMuted } = {}) {
       await runCommandWithTimeout('catt', ['-d', ip, 'volume', String(targetLevel)]);
     } else if (deviceType === 'airplay') {
       const playScript = path.join(__dirname, 'playAirplay.py');
-      await runCommandWithTimeout('python3', [playScript, 'volume', ip, String(targetLevel)]);
+      await runCommandWithTimeout('python3', [playScript, 'volume', ip, String(targetLevel), activeSession.deviceId || '']);
     }
 
     activeSession.volume = targetLevel;
