@@ -14,10 +14,15 @@ const { spawn, execSync } = require('child_process');
 const castManager = require('./services/castManager');
 const historyStore = require('./services/historyStore');
 const airplayPairManager = require('./services/airplayPairManager');
+const {
+  checkSystemDependencies,
+  checkFfmpegHealthAsync,
+  getFfmpegBin,
+  isHlsUrl,
+} = require('./services/systemDeps');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const VLC_PATH = '/Applications/VLC.app/Contents/MacOS/VLC';
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 app.use(
@@ -35,47 +40,40 @@ app.use((req, res, next) => {
   next();
 });
 
-// ── System Dependency Cache (checked once at startup) ─────────────────────────
-const systemStatus = { ytdlp: false, catt: false, vlc: false, atvremote: false, shakapackager: false };
-let shakaBin = 'shaka-packager';
-
-try {
-  execSync('which yt-dlp', { stdio: 'ignore' });
-  systemStatus.ytdlp = true;
-} catch (e) { /* yt-dlp not found */ }
-
-try {
-  execSync('which catt', { stdio: 'ignore' });
-  systemStatus.catt = true;
-} catch (e) { /* catt not found */ }
-
-try {
-  execSync('which atvremote', { stdio: 'ignore' });
-  systemStatus.atvremote = true;
-} catch (e) { /* atvremote not found */ }
-
-try {
-  execSync('which shaka-packager', { stdio: 'ignore' });
-  systemStatus.shakapackager = true;
-} catch (e) {
-  const SHAKA_PATH = '/Users/hientranthanh/.local/bin/shaka-packager';
-  if (fs.existsSync(SHAKA_PATH)) {
-    systemStatus.shakapackager = true;
-    shakaBin = SHAKA_PATH;
-  }
-}
-
-if (fs.existsSync(VLC_PATH)) {
-  systemStatus.vlc = true;
-}
+// ── System Dependency Cache (checked once at startup; ffmpeg refreshed on /api/status) ─
+const depCheck = checkSystemDependencies();
+const systemStatus = depCheck.status;
+const systemErrors = depCheck.errors;
+const shakaBin = depCheck.shakaBin;
 
 console.log('System dependency check:', JSON.stringify(systemStatus));
+if (Object.keys(systemErrors).length > 0) {
+  console.warn('System dependency issues:', JSON.stringify(systemErrors));
+}
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 
-// GET: System dependency status (cached from startup)
-app.get('/api/status', (_req, res) => {
-  res.json(systemStatus);
+// GET: System dependency status (refreshes ffmpeg runtime health asynchronously, coalescing concurrent probes)
+let pendingFfmpegCheck = null;
+app.get('/api/status', async (_req, res) => {
+  try {
+    if (!pendingFfmpegCheck) {
+      pendingFfmpegCheck = checkFfmpegHealthAsync().finally(() => {
+        pendingFfmpegCheck = null;
+      });
+    }
+    const ffmpegHealth = await pendingFfmpegCheck;
+    systemStatus.ffmpeg = ffmpegHealth.ok;
+    if (ffmpegHealth.ok) {
+      delete systemErrors.ffmpeg;
+    } else {
+      systemErrors.ffmpeg = ffmpegHealth.error;
+    }
+  } catch (err) {
+    systemStatus.ffmpeg = false;
+    systemErrors.ffmpeg = err.message || 'Failed to check ffmpeg status';
+  }
+  res.json({ ...systemStatus, errors: { ...systemErrors } });
 });
 
 // POST: Store custom headers and keys and return a single-use token (prevents credential leaks in URLs)
@@ -498,7 +496,7 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
   // If the stream is an HLS playlist (.m3u8), proxy the text manifest directly
   // and rewrite child segment URLs to route through /api/hls/segment.
   // This avoids dumping raw MPEG-TS into an .m3u8 URL, which causes infinite loading spinners.
-  const isHls = parsedKeys.length === 0 && (req.path.endsWith('.m3u8') || url.includes('m3u8'));
+  const isHls = parsedKeys.length === 0 && (req.path.endsWith('.m3u8') || isHlsUrl(url));
   if (isHls) {
     castManager.appendLog('AirPlay', `Stream Proxy: Serving rewritten HLS manifest for ${url}`);
     const fetchHeaders = {};
@@ -577,6 +575,9 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
 
   // Build yt-dlp arguments
   const ytdlpArgs = [];
+  if (process.env.FFMPEG_BIN) {
+    ytdlpArgs.push('--ffmpeg-location', process.env.FFMPEG_BIN);
+  }
   const headerKeys = [];
   if (parsedHeaders && typeof parsedHeaders === 'object') {
     Object.entries(parsedHeaders).forEach(([key, value]) => {
@@ -665,7 +666,7 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
         // at init time (scale, format) will hang indefinitely waiting for valid dimension data.
         // ONLY use filters that are dimension-agnostic at init time (settb, setpts).
         // VideoToolbox handles the 10-bit yuv420p10le → 8-bit yuv420p conversion internally.
-        ffmpegProc = spawn('ffmpeg', [
+        ffmpegProc = spawn(getFfmpegBin(), [
           '-y',
           '-i', pipeOut,
           '-f', 'lavfi',
@@ -688,7 +689,7 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
         ffmpegProc.stdout.pipe(res);
       } else {
         castManager.appendLog('System', `Stream Proxy: Piping raw decrypted fMP4 stream`);
-        if (url.includes('m3u8')) {
+        if (isHlsUrl(url)) {
           res.setHeader('Content-Type', 'video/mp2t');
         } else {
           res.setHeader('Content-Type', 'video/mp4');
@@ -763,7 +764,7 @@ app.get(['/api/stream', '/api/stream.m3u8', '/api/stream.mp4', '/api/stream.ts']
       const ytdlpProc = spawn('yt-dlp', ytdlpArgs);
       castManager.registerProxyProc(ytdlpProc);
 
-      if (url.includes('m3u8')) {
+      if (isHlsUrl(url)) {
         res.setHeader('Content-Type', 'video/mp2t');
       } else {
         res.setHeader('Content-Type', 'video/mp4');

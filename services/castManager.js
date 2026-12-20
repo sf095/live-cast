@@ -11,8 +11,8 @@ const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { checkFfmpegHealthAsync, isHlsUrl, VLC_PATH } = require('./systemDeps');
 
-const VLC_PATH = '/Applications/VLC.app/Contents/MacOS/VLC';
 const LOG_CAP = 1000;
 const SERVER_PORT = process.env.PORT || 3000;
 
@@ -359,7 +359,7 @@ async function startCast(url, ip, headers, deviceType = 'chromecast', deviceId =
   const priorVolume = activeSession ? activeSession.volume : 50;
   const priorPrevious = activeSession ? activeSession.previousVolume : 50;
 
-  activeSession = {
+  const session = {
     ytdlpProc: null,
     vlcProc: null,
     exitTimeoutId: null,
@@ -376,6 +376,7 @@ async function startCast(url, ip, headers, deviceType = 'chromecast', deviceId =
     logs: [],
     startTime: new Date(),
   };
+  activeSession = session;
 
   appendLog('System', `Initiating cast to ${ip} (${deviceType})`);
   appendLog('System', `Source URL: ${url}`);
@@ -390,8 +391,21 @@ async function startCast(url, ip, headers, deviceType = 'chromecast', deviceId =
     const headerToken = storeHeaders(headers || {}, keys || []);
     activeSession.headerToken = headerToken;
 
-    const isHls = url.includes('m3u8');
+    const isHls = isHlsUrl(url);
     const isDrm = keys && keys.length > 0;
+    if (isDrm && !isHls) {
+      const ffmpegHealth = await checkFfmpegHealthAsync();
+      if (activeSession !== session || session.status !== 'casting') {
+        return { success: false, error: 'Cast session was cancelled or superseded.' };
+      }
+      if (!ffmpegHealth.ok) {
+        const errMsg = `ffmpeg is required for DRM AirPlay streams but failed to run: ${ffmpegHealth.error}`;
+        appendLog('System-Error', errMsg);
+        session.status = 'error';
+        return { success: false, error: errMsg };
+      }
+    }
+
     const proxyPath = isHls ? '/api/stream.m3u8' : (isDrm ? '/api/stream.ts' : '/api/stream.mp4');
     const proxyUrl = `http://${localIp}:${SERVER_PORT}${proxyPath}?url=${encodedUrl}&token=${headerToken}`;
 
@@ -422,8 +436,25 @@ async function startCast(url, ip, headers, deviceType = 'chromecast', deviceId =
 
   // ── Chromecast / VLC path ────────────────────────────────────────────
 
+  // Live HLS streams require ffmpeg as yt-dlp's downloader; fail fast if ffmpeg is missing or broken
+  if (isHlsUrl(url)) {
+    const ffmpegHealth = await checkFfmpegHealthAsync();
+    if (activeSession !== session || session.status !== 'casting') {
+      return { success: false, error: 'Cast session was cancelled or superseded.' };
+    }
+    if (!ffmpegHealth.ok) {
+      const errMsg = `ffmpeg is required for HLS streams but failed to run: ${ffmpegHealth.error}`;
+      appendLog('System-Error', errMsg);
+      session.status = 'error';
+      return { success: false, error: errMsg };
+    }
+  }
+
   // Build yt-dlp arguments
   const ytdlpArgs = [];
+  if (process.env.FFMPEG_BIN) {
+    ytdlpArgs.push('--ffmpeg-location', process.env.FFMPEG_BIN);
+  }
   const headerKeys = [];
   if (headers && typeof headers === 'object') {
     Object.entries(headers).forEach(([key, value]) => {
