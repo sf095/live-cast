@@ -26,6 +26,7 @@ const state = {
 const el = {
   deps: {
     ytdlp: document.getElementById('dep-ytdlp'),
+    ffmpeg: document.getElementById('dep-ffmpeg'),
     catt: document.getElementById('dep-catt'),
     atvremote: document.getElementById('dep-atvremote'),
     shakapackager: document.getElementById('dep-shakapackager'),
@@ -117,10 +118,19 @@ function showToast(message, type = 'info') {
 
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
-  toast.innerHTML = `
-    <i data-lucide="${iconName}" style="width: 18px; height: 18px; flex-shrink: 0;"></i>
-    <span style="flex-grow: 1;">${message}</span>
-  `;
+
+  const icon = document.createElement('i');
+  icon.setAttribute('data-lucide', iconName);
+  icon.style.width = '18px';
+  icon.style.height = '18px';
+  icon.style.flexShrink = '0';
+
+  const textSpan = document.createElement('span');
+  textSpan.style.flexGrow = '1';
+  textSpan.textContent = message;
+
+  toast.appendChild(icon);
+  toast.appendChild(textSpan);
 
   container.appendChild(toast);
   refreshIcons(toast);
@@ -169,19 +179,28 @@ async function checkSystemStatus() {
   try {
     const res = await fetch('/api/status');
     const status = await res.json();
-    updateBadge(el.deps.ytdlp, status.ytdlp);
-    updateBadge(el.deps.catt, status.catt);
-    updateBadge(el.deps.atvremote, status.atvremote);
-    updateBadge(el.deps.shakapackager, status.shakapackager);
-    updateBadge(el.deps.vlc, status.vlc);
+    const errors = status.errors || {};
+    updateBadge(el.deps.ytdlp, status.ytdlp, errors.ytdlp);
+    updateBadge(el.deps.ffmpeg, status.ffmpeg, errors.ffmpeg);
+    updateBadge(el.deps.catt, status.catt, errors.catt);
+    updateBadge(el.deps.atvremote, status.atvremote, errors.atvremote);
+    updateBadge(el.deps.shakapackager, status.shakapackager, errors.shakapackager);
+    updateBadge(el.deps.vlc, status.vlc, errors.vlc);
   } catch (err) {
     console.error('Failed to get system dependency status:', err);
   }
 }
 
-function updateBadge(element, isOk) {
-  element.classList.toggle('active', isOk);
+function updateBadge(element, isOk, errorDetail) {
+  if (!element) return;
+  if (!element.dataset.defaultTitle) {
+    element.dataset.defaultTitle = element.title || '';
+  }
+  element.classList.toggle('active', Boolean(isOk));
   element.classList.toggle('inactive', !isOk);
+  element.title = !isOk && errorDetail
+    ? `Unavailable: ${errorDetail}`
+    : element.dataset.defaultTitle;
 }
 
 // ── Device Discovery ──────────────────────────────────────────────────────────
@@ -434,6 +453,7 @@ async function handleCastStart() {
       appendErrorLog(`Casting failed to start: ${data.error}`);
       showToast(`Cast failed: ${data.error}`, 'error');
       resetCastButtons();
+      checkSystemStatus();
 
       if (data.error && data.error.toLowerCase().includes('pairing required')) {
         openPairModal(ip, deviceId, true);
